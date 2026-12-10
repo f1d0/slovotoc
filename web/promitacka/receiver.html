@@ -12,7 +12,10 @@
   #stage { position: absolute; inset: 0; overflow: hidden; }
   .layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; opacity: 0;
            transition: opacity .35s ease, transform .15s linear; will-change: transform, opacity; }
-  video.layer { transition: transform .15s linear; background: #000; }
+  /* The video is never transformed: on Chromecast with Google TV a scaled <video> came out torn and smeared
+     (Filip's photos, 10. 12. 2026). Zoomed video is drawn into #cv instead, see drawLoop(). */
+  video.layer { transition: opacity .2s ease; transform: none; background: #000; }
+  #cv { position: absolute; left: 0; top: 0; width: 100%; height: 100%; opacity: 0; }
   #idle { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
           justify-content: center; gap: 18px; color: #9a9a9a; font: 500 34px/1.2 "Google Sans", Roboto, sans-serif;
           transition: opacity .4s; }
@@ -28,6 +31,7 @@
   <img id="imgA" class="layer" alt="">
   <img id="imgB" class="layer" alt="">
   <video id="vid" class="layer" playsinline></video>
+  <canvas id="cv"></canvas>
 </div>
 <div id="idle">
   <svg viewBox="0 0 24 24" fill="none" stroke="#ff9f0a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -52,23 +56,94 @@ function reply(senderId, obj) {
   if (ctx && senderId) { try { ctx.sendCustomMessage(NS, senderId, obj); } catch (e) {} }
 }
 
-/** Places the shown picture so that `rect` fills the TV like on the phone; never smaller than "fit". */
-function place(animate) {
-  if (!shown || !shown.nw || !shown.nh) return;
-  const W = innerWidth, H = innerHeight, el = shown.el;
-  const k = Math.min(W / shown.nw, H / shown.nh);
-  const fw = shown.nw * k, fh = shown.nh * k;
-  el.style.width = fw + 'px';
-  el.style.height = fh + 'px';
-  const r = rect;
+/** Geometry: picture nw×nh shown so that rect r fills the W×H screen; never smaller than "fit".
+    Returns fit size (fw, fh), zoom s and the offset (tx, ty) of the scaled fit picture. */
+function geometry(nw, nh, r, W, H) {
+  const k = Math.min(W / nw, H / nh);
+  const fw = nw * k, fh = nh * k;
   const s = Math.max(1, Math.min(W / (r.w * fw), H / (r.h * fh)));
   const cx = (r.x + r.w / 2) * fw, cy = (r.y + r.h / 2) * fh;
   let tx = W / 2 - s * cx, ty = H / 2 - s * cy;
   tx = s * fw >= W ? Math.min(0, Math.max(W - s * fw, tx)) : (W - s * fw) / 2;
   ty = s * fh >= H ? Math.min(0, Math.max(H - s * fh, ty)) : (H - s * fh) / 2;
+  return { k, fw, fh, s, tx, ty };
+}
+
+/** Places the shown picture so that `rect` fills the TV like on the phone. */
+function place(animate) {
+  if (!shown || !shown.nw || !shown.nh) return;
+  const W = innerWidth, H = innerHeight, el = shown.el;
+  if (el === vid) { placeVideo(); return; }
+  const g = geometry(shown.nw, shown.nh, rect, W, H);
+  el.style.width = g.fw + 'px';
+  el.style.height = g.fh + 'px';
   if (!animate) { el.style.transition = 'none'; }
-  el.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+  el.style.transform = `translate(${g.tx}px, ${g.ty}px) scale(${g.s})`;
   if (!animate) { void el.offsetWidth; el.style.transition = ''; }
+}
+
+// ---- Video: plain <video> when not zoomed, canvas copy of the visible part when zoomed ----
+const cv = $('cv');
+const cctx = cv.getContext('2d', { alpha: false });
+let cur = null;             // rect currently drawn (eases towards `rect`)
+let looping = false;
+const isFull = r => r.w >= 0.999 && r.h >= 0.999;
+
+function placeVideo() {
+  const W = innerWidth, H = innerHeight;
+  // Fit position via left/top/width/height – no CSS transform on the video element at all.
+  const g = geometry(shown.nw, shown.nh, { x: 0, y: 0, w: 1, h: 1 }, W, H);
+  Object.assign(vid.style, { left: g.tx + 'px', top: g.ty + 'px', width: g.fw + 'px', height: g.fh + 'px' });
+  if (!isFull(rect) && !looping) { if (!cur) cur = { x: 0, y: 0, w: 1, h: 1 }; looping = true; requestAnimationFrame(drawLoop); }
+}
+
+function drawLoop() {
+  if (!shown || shown.el !== vid) { stopCanvas(); return; }
+  const dpr = devicePixelRatio || 1, W = innerWidth, H = innerHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  }
+  // Ease towards the rect from the phone (it sends ~20 updates/s; this smooths them to the frame rate).
+  const a = 0.35;
+  cur = { x: cur.x + (rect.x - cur.x) * a, y: cur.y + (rect.y - cur.y) * a,
+          w: cur.w + (rect.w - cur.w) * a, h: cur.h + (rect.h - cur.h) * a };
+  const done = Math.abs(cur.x - rect.x) + Math.abs(cur.y - rect.y) + Math.abs(cur.w - rect.w) + Math.abs(cur.h - rect.h) < 0.002;
+  if (done) cur = { ...rect };
+  if (isFull(cur)) { stopCanvas(); return; }          // back to the plain video
+  drawVideoFrame(cur, W, H, dpr);
+  if (cv.style.opacity !== '1') { cv.style.opacity = 1; vid.style.opacity = 0; }
+  requestAnimationFrame(drawLoop);
+}
+
+function drawVideoFrame(r, W, H, dpr) {
+  const nw = vid.videoWidth, nh = vid.videoHeight;
+  if (!nw || !nh) return;
+  const g = geometry(nw, nh, r, W, H);
+  const sc = g.s * g.k;                                // source pixels → screen pixels
+  const dl = Math.max(0, g.tx), dr = Math.min(W, g.tx + g.s * g.fw);
+  const dt = Math.max(0, g.ty), db = Math.min(H, g.ty + g.s * g.fh);
+  cctx.fillStyle = '#000';
+  cctx.fillRect(0, 0, cv.width, cv.height);
+  if (dr <= dl || db <= dt) return;
+  try {
+    cctx.drawImage(vid, (dl - g.tx) / sc, (dt - g.ty) / sc, (dr - dl) / sc, (db - dt) / sc,
+                   dl * dpr, dt * dpr, (dr - dl) * dpr, (db - dt) * dpr);
+  } catch (e) {}
+}
+
+function stopCanvas() {
+  looping = false; cur = null;
+  if (shown && shown.el === vid) vid.style.opacity = 1;
+  cv.style.opacity = 0;
+}
+
+/** Average brightness of a few canvas pixels – lets a test confirm the TV really draws the zoomed video. */
+function probe() {
+  try {
+    const d = cctx.getImageData(cv.width / 4, cv.height / 4, 8, 8).data;
+    let sum = 0; for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2];
+    return Math.round(sum / (d.length / 4) / 3);
+  } catch (e) { return 'err ' + e.message; }
 }
 
 function clampRect(m) {
@@ -108,6 +183,7 @@ function showPhoto(m, senderId) {
 
 function stopVideo() {
   vid.style.opacity = 0;
+  looping = false; cur = null; cv.style.opacity = 0;
   if (pm && pm.getPlayerState && pm.getPlayerState() !== cast.framework.messages.PlayerState.IDLE) {
     try { pm.stop(); } catch (e) {}
   }
@@ -138,11 +214,17 @@ function handle(m, senderId) {
     case 'zoom':
       rect = clampRect(m);
       place(true);
-      if (m.ack) reply(senderId, { type: 'zoomed', transform: shown ? shown.el.style.transform : null,
-                                  el: shown ? shown.el.tagName : null });
+      if (m.ack) setTimeout(() => reply(senderId, {
+        type: 'zoomed', el: shown ? shown.el.tagName : null,
+        transform: shown && shown.el !== vid ? shown.el.style.transform : null,
+        canvas: cv.style.opacity === '1', probe: cv.style.opacity === '1' ? probe() : null,
+        video: shown && shown.el === vid ? [vid.videoWidth, vid.videoHeight, vid.paused] : null,
+        dpr: devicePixelRatio }), 800);
       break;
     case 'clear':
       photoSeq++; stopVideo(); imgs.forEach(i => { i.style.opacity = 0; }); shown = null; setIdle(true); break;
+    case 'previewVideo':                      // normal-browser preview only (no Cast framework there)
+      vid.src = m.url; vid.muted = true; vid.loop = true; vid.play(); showVideo(); break;
     case 'ping':
       reply(senderId, { type: 'pong', w: innerWidth, h: innerHeight, ua: navigator.userAgent }); break;
   }
