@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<title>Promítačka</title>
+<!-- Promítačka – own Chromecast receiver (Cast app 7F7E4984), served from slovotoc.cz/promitacka/.
+     Photos come as a custom message (shown in <img>, zoomable); videos come as a normal media LOAD
+     that the Cast framework plays into our own <video>, which is zoomable the same way. -->
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+  #stage { position: absolute; inset: 0; overflow: hidden; }
+  .layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; opacity: 0;
+           transition: opacity .35s ease, transform .15s linear; will-change: transform, opacity; }
+  video.layer { transition: transform .15s linear; background: #000; }
+  #idle { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+          justify-content: center; gap: 18px; color: #9a9a9a; font: 500 34px/1.2 "Google Sans", Roboto, sans-serif;
+          transition: opacity .4s; }
+  #idle svg { width: 96px; height: 96px; }
+  #spin { position: absolute; right: 48px; bottom: 40px; width: 36px; height: 36px; border-radius: 50%;
+          border: 4px solid rgba(255,255,255,.25); border-top-color: #fff; animation: r 1s linear infinite;
+          opacity: 0; transition: opacity .3s; }
+  @keyframes r { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="stage">
+  <img id="imgA" class="layer" alt="">
+  <img id="imgB" class="layer" alt="">
+  <video id="vid" class="layer" playsinline></video>
+</div>
+<div id="idle">
+  <svg viewBox="0 0 24 24" fill="none" stroke="#ff9f0a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2.5" y="5" width="19" height="12" rx="2"/><path d="M8 21h8M12 17v4"/>
+  </svg>
+  <div>Promítačka</div>
+</div>
+<div id="spin"></div>
+<script>
+'use strict';
+const NS = 'urn:x-cast:cz.fido.promitacka';
+const $ = id => document.getElementById(id);
+const imgs = [$('imgA'), $('imgB')];
+const vid = $('vid');
+let front = 0;              // index of the visible <img>
+let shown = null;           // { el, nw, nh } – what the zoom applies to
+let rect = { x: 0, y: 0, w: 1, h: 1 };   // part of the picture the phone shows (0..1)
+let photoSeq = 0;
+let ctx = null, pm = null;
+
+function reply(senderId, obj) {
+  if (ctx && senderId) { try { ctx.sendCustomMessage(NS, senderId, obj); } catch (e) {} }
+}
+
+/** Places the shown picture so that `rect` fills the TV like on the phone; never smaller than "fit". */
+function place(animate) {
+  if (!shown || !shown.nw || !shown.nh) return;
+  const W = innerWidth, H = innerHeight, el = shown.el;
+  const k = Math.min(W / shown.nw, H / shown.nh);
+  const fw = shown.nw * k, fh = shown.nh * k;
+  el.style.width = fw + 'px';
+  el.style.height = fh + 'px';
+  const r = rect;
+  const s = Math.max(1, Math.min(W / (r.w * fw), H / (r.h * fh)));
+  const cx = (r.x + r.w / 2) * fw, cy = (r.y + r.h / 2) * fh;
+  let tx = W / 2 - s * cx, ty = H / 2 - s * cy;
+  tx = s * fw >= W ? Math.min(0, Math.max(W - s * fw, tx)) : (W - s * fw) / 2;
+  ty = s * fh >= H ? Math.min(0, Math.max(H - s * fh, ty)) : (H - s * fh) / 2;
+  if (!animate) { el.style.transition = 'none'; }
+  el.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+  if (!animate) { void el.offsetWidth; el.style.transition = ''; }
+}
+
+function clampRect(m) {
+  const x = Math.max(0, Math.min(1, +m.x || 0)), y = Math.max(0, Math.min(1, +m.y || 0));
+  const w = Math.max(0.02, Math.min(1 - x, +m.w || 1)), h = Math.max(0.02, Math.min(1 - y, +m.h || 1));
+  return { x, y, w, h };
+}
+
+function setIdle(on) { $('idle').style.opacity = on ? 1 : 0; }
+function setSpin(on) { $('spin').style.opacity = on ? 1 : 0; }
+
+function showPhoto(m, senderId) {
+  const seq = ++photoSeq;
+  const next = imgs[1 - front];
+  const pic = new Image();
+  setSpin(true);
+  pic.onload = () => {
+    if (seq !== photoSeq) return;          // a newer photo was asked for meanwhile
+    next.src = pic.src;
+    stopVideo();
+    shown = { el: next, nw: pic.naturalWidth, nh: pic.naturalHeight };
+    rect = m.rect ? clampRect(m.rect) : { x: 0, y: 0, w: 1, h: 1 };
+    place(false);
+    next.style.opacity = 1;
+    imgs[front].style.opacity = 0;
+    front = 1 - front;
+    setIdle(false); setSpin(false);
+    reply(senderId, { type: 'shown', url: m.url, w: pic.naturalWidth, h: pic.naturalHeight });
+  };
+  pic.onerror = () => {
+    if (seq !== photoSeq) return;
+    setSpin(false);
+    reply(senderId, { type: 'error', what: 'photo', url: m.url });
+  };
+  pic.src = m.url;
+}
+
+function stopVideo() {
+  vid.style.opacity = 0;
+  if (pm && pm.getPlayerState && pm.getPlayerState() !== cast.framework.messages.PlayerState.IDLE) {
+    try { pm.stop(); } catch (e) {}
+  }
+}
+
+function showVideo() {
+  photoSeq++;                               // a photo still loading must not cover the video
+  imgs.forEach(i => { i.style.opacity = 0; });
+  rect = { x: 0, y: 0, w: 1, h: 1 };
+  shown = { el: vid, nw: vid.videoWidth || 16, nh: vid.videoHeight || 9 };
+  place(false);
+  vid.style.opacity = 1;
+  setIdle(false);
+}
+
+vid.addEventListener('loadedmetadata', () => {
+  if (shown && shown.el === vid) { shown.nw = vid.videoWidth; shown.nh = vid.videoHeight; place(false); }
+});
+vid.addEventListener('waiting', () => setSpin(true));
+vid.addEventListener('playing', () => setSpin(false));
+vid.addEventListener('pause', () => setSpin(false));
+addEventListener('resize', () => place(false));
+
+function handle(m, senderId) {
+  if (!m || typeof m !== 'object') return;
+  switch (m.type) {
+    case 'photo': showPhoto(m, senderId); break;
+    case 'zoom':
+      rect = clampRect(m);
+      place(true);
+      if (m.ack) reply(senderId, { type: 'zoomed', transform: shown ? shown.el.style.transform : null,
+                                  el: shown ? shown.el.tagName : null });
+      break;
+    case 'clear':
+      photoSeq++; stopVideo(); imgs.forEach(i => { i.style.opacity = 0; }); shown = null; setIdle(true); break;
+    case 'ping':
+      reply(senderId, { type: 'pong', w: innerWidth, h: innerHeight, ua: navigator.userAgent }); break;
+  }
+}
+
+window.handle = handle;     // preview in a normal browser: handle({type:'photo', url:…})
+if (window.cast && cast.framework && /CrKey|Android/i.test(navigator.userAgent)) {
+  ctx = cast.framework.CastReceiverContext.getInstance();
+  pm = ctx.getPlayerManager();
+  pm.setMediaElement(vid);
+  pm.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, req => { showVideo(); return req; });
+  ctx.addCustomMessageListener(NS, e => handle(e.data, e.senderId));
+  ctx.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, e => {
+    if (ctx.getSenders().length === 0 && e.reason === cast.framework.system.DisconnectReason.REQUESTED_BY_SENDER) ctx.stop();
+  });
+  const options = new cast.framework.CastReceiverOptions();
+  options.disableIdleTimeout = true;          // photos are not "media": without this the TV would quit after a while
+  options.customNamespaces = { [NS]: cast.framework.system.MessageType.JSON };
+  options.maxInactivity = 3600;
+  ctx.start(options);
+}
+</script>
+</body>
+</html>
