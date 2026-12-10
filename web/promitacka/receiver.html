@@ -61,10 +61,11 @@ function reply(senderId, obj) {
 
 /** Geometry: picture nw×nh shown so that rect r fills the W×H screen; never smaller than "fit".
     Returns fit size (fw, fh), zoom s and the offset (tx, ty) of the scaled fit picture. */
-function geometry(nw, nh, r, W, H) {
+function geometry(nw, nh, r, W, H, maxS) {
   const k = Math.min(W / nw, H / nh);
   const fw = nw * k, fh = nh * k;
-  const s = Math.max(1, Math.min(W / (r.w * fw), H / (r.h * fh)));
+  let s = Math.max(1, Math.min(W / (r.w * fw), H / (r.h * fh)));
+  if (maxS) s = Math.max(1, Math.min(s, maxS));
   const cx = (r.x + r.w / 2) * fw, cy = (r.y + r.h / 2) * fh;
   let tx = W / 2 - s * cx, ty = H / 2 - s * cy;
   tx = s * fw >= W ? Math.min(0, Math.max(W - s * fw, tx)) : (W - s * fw) / 2;
@@ -96,9 +97,18 @@ const isFull = r => r.w >= 0.999 && r.h >= 0.999;
 // 'transform' tore the picture on Filip's real videos (10. 12. 2026). 'layout' = resize the element itself.
 let videoMode = 'layout';
 
+// Chromecast Ultra breaks the zoomed video (seam down the middle, colour smears) once one video pixel
+// is stretched over more than ~2 screen pixels. Tested 10. 12. 2026 with Filip watching:
+// 1080×1920 clean up to 3× (1.69 px), 608×1080 broken at 2× (2.0 px). So the TV stops at 1.7.
+const MAX_VIDEO_STRETCH = 1.7;
+function videoMaxZoom(W, H) {
+  const k = Math.min(W / shown.nw, H / shown.nh) * (devicePixelRatio || 1);   // screen px per video px at fit
+  return MAX_VIDEO_STRETCH / k;
+}
+
 function placeVideo() {
   const W = innerWidth, H = innerHeight;
-  const g = geometry(shown.nw, shown.nh, rect, W, H);
+  const g = geometry(shown.nw, shown.nh, rect, W, H, videoMode === 'canvas' ? 0 : videoMaxZoom(W, H));
   if (videoMode === 'canvas') {
     const f = geometry(shown.nw, shown.nh, { x: 0, y: 0, w: 1, h: 1 }, W, H);
     Object.assign(vid.style, { transform: 'none', left: f.tx + 'px', top: f.ty + 'px', width: f.fw + 'px', height: f.fh + 'px' });
@@ -240,7 +250,8 @@ function handle(m, senderId) {
         transform: shown && shown.el !== vid ? shown.el.style.transform : null,
         canvas: cv.style.opacity === '1', probe: cv.style.opacity === '1' ? probe() : null,
         video: shown && shown.el === vid ? [vid.videoWidth, vid.videoHeight, vid.paused] : null,
-        mode: videoMode, dpr: devicePixelRatio }), 800);
+        mode: videoMode, dpr: devicePixelRatio,
+        maxZoom: shown && shown.el === vid ? +videoMaxZoom(innerWidth, innerHeight).toFixed(2) : null }), 800);
       break;
     case 'clear':
       photoSeq++; stopVideo(); imgs.forEach(i => { i.style.opacity = 0; }); shown = null; setIdle(true); break;
