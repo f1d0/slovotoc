@@ -97,13 +97,16 @@ const isFull = r => r.w >= 0.999 && r.h >= 0.999;
 // 'transform' tore the picture on Filip's real videos (10. 12. 2026). 'layout' = resize the element itself.
 let videoMode = 'layout';
 
-// Chromecast Ultra breaks the zoomed video (seam down the middle, colour smears) once one video pixel
-// is stretched over more than ~2 screen pixels. Tested 10. 12. 2026 with Filip watching:
-// 1080×1920 clean up to 3× (1.69 px), 608×1080 broken at 2× (2.0 px). So the TV stops at 1.7.
-const MAX_VIDEO_STRETCH = 1.7;
+// Chromecast Ultra tore zoomed video (seam down the middle, two halves from different frames, colour smears).
+// Tested 10. 12. 2026 with Filip at the TV: 608×1080 broke at any zoom above 1× (even 1.5×, under this cap),
+// 1080×1920 stayed clean up to 3× (the highest tried). So the size of the source decides, not the stretch;
+// the app now converts upright videos to 1080×1920. The cap stays as a safety net until higher zooms are
+// tested; a zoom message may override it with maxStretch (0 = no cap) for that test.
+let maxStretch = 1.7;      // screen pixels per video pixel
 function videoMaxZoom(W, H) {
+  if (!maxStretch) return 0;
   const k = Math.min(W / shown.nw, H / shown.nh) * (devicePixelRatio || 1);   // screen px per video px at fit
-  return MAX_VIDEO_STRETCH / k;
+  return maxStretch / k;
 }
 
 function placeVideo() {
@@ -243,6 +246,7 @@ function handle(m, senderId) {
     case 'photo': showPhoto(m, senderId); break;
     case 'zoom':
       if (m.mode === 'layout' || m.mode === 'transform' || m.mode === 'canvas') videoMode = m.mode;
+      if (typeof m.maxStretch === 'number') maxStretch = m.maxStretch;
       rect = clampRect(m);
       place(true);
       if (m.ack) setTimeout(() => reply(senderId, {
@@ -251,7 +255,8 @@ function handle(m, senderId) {
         canvas: cv.style.opacity === '1', probe: cv.style.opacity === '1' ? probe() : null,
         video: shown && shown.el === vid ? [vid.videoWidth, vid.videoHeight, vid.paused] : null,
         mode: videoMode, dpr: devicePixelRatio,
-        maxZoom: shown && shown.el === vid ? +videoMaxZoom(innerWidth, innerHeight).toFixed(2) : null }), 800);
+        maxZoom: shown && shown.el === vid ? +videoMaxZoom(innerWidth, innerHeight).toFixed(2) : null,
+        size: shown && shown.el === vid ? [vid.style.width, vid.style.height] : null }), 800);
       break;
     case 'clear':
       photoSeq++; stopVideo(); imgs.forEach(i => { i.style.opacity = 0; }); shown = null; setIdle(true); break;
