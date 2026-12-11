@@ -268,7 +268,10 @@ function stopMirror() {
 async function startMirror(m, senderId) {
   stopMirror(); stopVideo(); photoSeq++;
   imgs.forEach(i => { i.style.opacity = 0; }); shown = null;
-  const target = m.target || 0.5, maxLag = m.maxLag || 1.5;
+  // Right after a piece arrives the buffer holds up to one piece more than just before, so the limits
+  // count from one piece length (seg): first test jumped on every piece with a fixed 1.5 s limit.
+  const seg = m.seg || 1, margin = m.target || 0.3;
+  const high = seg + margin, maxLag = high + (m.jumpAfter || 1.5);
   const base = m.url.replace(/[^/]*$/, '');
   const S = M = { stopped: false, next: -1, got: 0, jumps: 0, stalls: 0, playing: false, last: Date.now() };
   setIdle(false); setSpin(true);
@@ -300,8 +303,8 @@ async function startMirror(m, senderId) {
     const b = mir.buffered; if (!b.length) return;
     const end = b.end(b.length - 1);
     if (!S.playing) {
-      if (end - b.start(0) >= Math.min(target, 0.3)) {
-        mir.currentTime = Math.max(b.start(0), end - target); mir.play().catch(() => {});
+      if (end - b.start(0) >= 0.2) {
+        mir.currentTime = Math.max(b.start(0), end - Math.min(high, end - b.start(0))); mir.play().catch(() => {});
         S.playing = true; mir.style.opacity = 1; setSpin(false);
       }
       return;
@@ -310,8 +313,8 @@ async function startMirror(m, senderId) {
     let inside = false;
     for (let i = 0; i < b.length; i++) if (t >= b.start(i) - 0.05 && t <= b.end(i)) inside = true;
     const lag = end - t;
-    if (!inside || lag > maxLag) { mir.currentTime = Math.max(b.start(b.length - 1), end - target); S.jumps++; }
-    else if (m.rate !== false) mir.playbackRate = lag > target + 0.35 ? 1.1 : 1.0;
+    if (!inside || lag > maxLag) { mir.currentTime = Math.max(b.start(b.length - 1), end - margin); S.jumps++; }
+    else if (m.rate !== false) mir.playbackRate = lag > high + 0.15 ? 1.1 : 1.0;
     if (m.stats && Date.now() - (S.statAt || 0) > 1000) {
       S.statAt = Date.now();
       reply(senderId, { type: 'mirrorStats', pos: +t.toFixed(3), end: +end.toFixed(3), lag: +lag.toFixed(3), got: S.got,
