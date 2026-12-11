@@ -109,9 +109,17 @@ function videoMaxZoom(W, H) {
   return maxStretch / k;
 }
 
+// Chromecast Ultra (CrKey, Chrome 90) tears landscape video at almost every zoom – 4K direct and 1920×1080
+// converted alike, wherever the crop starts (blind test with Filip, 11. 12. 2026). Upright 1080×1920 stayed
+// clean up to 4×. So on CrKey devices a landscape video stays whole on the TV; the phone still zooms.
+const isCrKey = /CrKey/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+let landscapeVideoZoom = !isCrKey;
+const videoZoomBlocked = () => !landscapeVideoZoom && shown && shown.nw > shown.nh;
+
 function placeVideo() {
   const W = innerWidth, H = innerHeight;
-  const g = geometry(shown.nw, shown.nh, rect, W, H, videoMode === 'canvas' ? 0 : videoMaxZoom(W, H));
+  const r = videoZoomBlocked() ? { x: 0, y: 0, w: 1, h: 1 } : rect;
+  const g = geometry(shown.nw, shown.nh, r, W, H, videoMode === 'canvas' ? 0 : videoMaxZoom(W, H));
   if (videoMode === 'canvas') {
     const f = geometry(shown.nw, shown.nh, { x: 0, y: 0, w: 1, h: 1 }, W, H);
     Object.assign(vid.style, { transform: 'none', left: f.tx + 'px', top: f.ty + 'px', width: f.fw + 'px', height: f.fh + 'px' });
@@ -247,6 +255,7 @@ function handle(m, senderId) {
     case 'zoom':
       if (m.mode === 'layout' || m.mode === 'transform' || m.mode === 'canvas') videoMode = m.mode;
       if (typeof m.maxStretch === 'number') maxStretch = m.maxStretch;
+      if (typeof m.landscapeZoom === 'boolean') landscapeVideoZoom = m.landscapeZoom;   // tests only
       rect = clampRect(m);
       place(true);
       if (m.ack) setTimeout(() => reply(senderId, {
@@ -256,7 +265,7 @@ function handle(m, senderId) {
         video: shown && shown.el === vid ? [vid.videoWidth, vid.videoHeight, vid.paused] : null,
         mode: videoMode, dpr: devicePixelRatio,
         maxZoom: shown && shown.el === vid ? +videoMaxZoom(innerWidth, innerHeight).toFixed(2) : null,
-        size: shown && shown.el === vid ? [vid.style.width, vid.style.height] : null }), 800);
+        size: shown && shown.el === vid ? [vid.style.width, vid.style.height] : null, blocked: !!videoZoomBlocked() }), 800);
       break;
     case 'clear':
       photoSeq++; stopVideo(); imgs.forEach(i => { i.style.opacity = 0; }); shown = null; setIdle(true); break;
