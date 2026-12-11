@@ -34,6 +34,7 @@
   <img id="imgB" class="layer" alt="">
   <video id="vid" class="layer" playsinline></video>
   <canvas id="cv"></canvas>
+  <video id="mir" class="layer" playsinline style="width:100%;height:100%;object-fit:contain"></video>
 </div>
 <div id="idle">
   <svg viewBox="0 0 24 24" fill="none" stroke="#ff9f0a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -250,10 +251,98 @@ vid.addEventListener('playing', () => setSpin(false));
 vid.addEventListener('pause', () => setSpin(false));
 addEventListener('resize', () => place(false));
 
+// ---- Screen mirroring, fast path (11. 12. 2026). The Cast player kept ~10 s of buffer behind the phone.
+// Here the page itself fetches the phone's short fMP4 pieces (init.mp4, live<N>.m4s – the same files the
+// HLS list names) and feeds them to MediaSource, staying ~0.5 s behind the newest piece. Tested before
+// building it: on the Ultra (Chrome 90) fetch from this https page to http://<phone> works, MSE plays H.264 High.
+const mir = $('mir');
+let M = null;                               // the running mirror, or null
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function stopMirror() {
+  if (!M) return;
+  M.stopped = true; clearInterval(M.timer);
+  mir.style.opacity = 0;
+  try { mir.pause(); mir.removeAttribute('src'); mir.load(); } catch (e) {}
+  M = null;
+}
+async function startMirror(m, senderId) {
+  stopMirror(); stopVideo(); photoSeq++;
+  imgs.forEach(i => { i.style.opacity = 0; }); shown = null;
+  const target = m.target || 0.5, maxLag = m.maxLag || 1.5;
+  const base = m.url.replace(/[^/]*$/, '');
+  const S = M = { stopped: false, next: -1, got: 0, jumps: 0, stalls: 0, playing: false, last: Date.now() };
+  setIdle(false); setSpin(true);
+  const ms = new MediaSource();
+  mir.src = URL.createObjectURL(ms);
+  await new Promise(r => ms.addEventListener('sourceopen', r, { once: true }));
+  if (S.stopped) return;
+  let sb;
+  const get = async name => { const r = await fetch(base + name, { cache: 'no-store' }); if (!r.ok) throw 'http ' + r.status; return r.arrayBuffer(); };
+  const append = buf => new Promise((res, rej) => {
+    const ok = () => { sb.removeEventListener('error', bad); res(); };
+    const bad = () => { sb.removeEventListener('updateend', ok); rej('append'); };
+    sb.addEventListener('updateend', ok, { once: true }); sb.addEventListener('error', bad, { once: true });
+    sb.appendBuffer(buf);
+  });
+  try {
+    sb = ms.addSourceBuffer(m.mime || 'video/mp4; codecs="avc1.640028,mp4a.40.2"');
+    const list = await (await fetch(m.url, { cache: 'no-store' })).text();
+    const nums = [...list.matchAll(/live(\d+)\.m4s/g)].map(x => +x[1]);
+    if (!nums.length) throw 'no pieces yet';
+    S.next = nums[nums.length - 1];         // start with the newest piece only
+    await append(await get('init.mp4'));
+  } catch (e) { setSpin(false); reply(senderId, { type: 'mirror', error: String(e) }); return; }
+  mir.addEventListener('waiting', () => { if (M === S && S.playing) S.stalls++; });
+
+  // Keep close to the newest picture: catch up a little faster, or jump when far behind.
+  S.timer = setInterval(() => {
+    if (S.stopped) return;
+    const b = mir.buffered; if (!b.length) return;
+    const end = b.end(b.length - 1);
+    if (!S.playing) {
+      if (end - b.start(0) >= Math.min(target, 0.3)) {
+        mir.currentTime = Math.max(b.start(0), end - target); mir.play().catch(() => {});
+        S.playing = true; mir.style.opacity = 1; setSpin(false);
+      }
+      return;
+    }
+    const t = mir.currentTime;
+    let inside = false;
+    for (let i = 0; i < b.length; i++) if (t >= b.start(i) - 0.05 && t <= b.end(i)) inside = true;
+    const lag = end - t;
+    if (!inside || lag > maxLag) { mir.currentTime = Math.max(b.start(b.length - 1), end - target); S.jumps++; }
+    else if (m.rate !== false) mir.playbackRate = lag > target + 0.35 ? 1.1 : 1.0;
+    if (m.stats && Date.now() - (S.statAt || 0) > 1000) {
+      S.statAt = Date.now();
+      reply(senderId, { type: 'mirrorStats', pos: +t.toFixed(3), end: +end.toFixed(3), lag: +lag.toFixed(3), got: S.got,
+                        jumps: S.jumps, stalls: S.stalls, rate: mir.playbackRate, ranges: b.length, paused: mir.paused });
+    }
+    if (Date.now() - S.last > 6000) {      // no new piece for 6 s: the broadcast was stopped
+      reply(senderId, { type: 'mirrorEnded' });
+      stopMirror(); setIdle(true);
+    }
+  }, 100);
+
+  // Fetch piece after piece; a piece not made yet is simply asked for again a moment later.
+  while (!S.stopped) {
+    let buf = null;
+    try { buf = await get('live' + S.next + '.m4s'); } catch (e) { await sleep(m.poll || 60); continue; }
+    if (S.stopped) break;
+    try {
+      const b = mir.buffered;               // drop what is long played (memory)
+      if (b.length && mir.currentTime - b.start(0) > 30) await new Promise(r => { sb.addEventListener('updateend', r, { once: true }); sb.remove(0, mir.currentTime - 10); });
+      await append(buf);
+    } catch (e) { reply(senderId, { type: 'mirror', error: String(e) }); stopMirror(); setIdle(true); break; }
+    S.next++; S.got++; S.last = Date.now();
+  }
+}
+
 function handle(m, senderId) {
   if (!m || typeof m !== 'object') return;
   switch (m.type) {
-    case 'photo': showPhoto(m, senderId); break;
+    case 'photo': stopMirror(); showPhoto(m, senderId); break;
+    case 'mirror': startMirror(m, senderId); break;
+    case 'mirrorStop': stopMirror(); setIdle(true); break;
     case 'zoom':
       if (m.mode === 'layout' || m.mode === 'transform' || m.mode === 'canvas') videoMode = m.mode;
       if (typeof m.maxStretch === 'number') maxStretch = m.maxStretch;
@@ -270,7 +359,7 @@ function handle(m, senderId) {
         size: shown && shown.el === vid ? [vid.style.width, vid.style.height] : null, blocked: !!videoZoomBlocked() }), 800);
       break;
     case 'clear':
-      photoSeq++; stopVideo(); imgs.forEach(i => { i.style.opacity = 0; }); shown = null; setIdle(true); break;
+      stopMirror(); photoSeq++; stopVideo(); imgs.forEach(i => { i.style.opacity = 0; }); shown = null; setIdle(true); break;
     case 'label': {                           // tests: big caption so Filip can tell variants apart
       const l = $('label'); l.textContent = m.text || ''; l.style.opacity = m.text ? 1 : 0; break;
     }
@@ -301,7 +390,7 @@ if (window.cast && cast.framework && /CrKey|Android/i.test(navigator.userAgent))
   ctx = cast.framework.CastReceiverContext.getInstance();
   pm = ctx.getPlayerManager();
   pm.setMediaElement(vid);
-  pm.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, req => { showVideo(); return req; });
+  pm.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, req => { stopMirror(); showVideo(); return req; });
   ctx.addCustomMessageListener(NS, e => handle(e.data, e.senderId));
   ctx.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, e => {
     if (ctx.getSenders().length === 0 && e.reason === cast.framework.system.DisconnectReason.REQUESTED_BY_SENDER) ctx.stop();
