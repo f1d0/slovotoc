@@ -274,6 +274,21 @@ function handle(m, senderId) {
     }
     case 'previewVideo':                      // normal-browser preview only (no Cast framework there)
       vid.src = m.url; vid.muted = true; vid.loop = true; vid.play(); showVideo(); break;
+    case 'netprobe': {                        // tests: which ways to reach the phone over plain http work here
+      const out = { type: 'netprobe' };
+      const done = () => { if ('fetch' in out && 'ws' in out && 'xhr' in out) reply(senderId, out); };
+      fetch(m.url, { cache: 'no-store' }).then(r => { out.fetch = 'ok ' + r.status; done(); })
+        .catch(e => { out.fetch = 'err ' + e.message; done(); });
+      try { const x = new XMLHttpRequest(); x.open('GET', m.url); x.onload = () => { out.xhr = 'ok ' + x.status; done(); };
+            x.onerror = () => { out.xhr = 'err'; done(); }; x.send(); } catch (e) { out.xhr = 'throw ' + e.message; done(); }
+      try { const ws = new WebSocket(m.url.replace(/^http/, 'ws'));
+            ws.onopen = () => { out.ws = 'open'; ws.close(); done(); };
+            ws.onerror = () => { if (!('ws' in out)) { out.ws = 'error (not blocked)'; done(); } };
+      } catch (e) { out.ws = 'throw ' + e.name + ': ' + e.message; done(); }
+      out.mse = typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028,mp4a.40.2"');
+      out.secure = window.isSecureContext;
+      break;
+    }
     case 'ping':
       reply(senderId, { type: 'pong', w: innerWidth, h: innerHeight, ua: navigator.userAgent }); break;
   }
