@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<title>Promítačka</title>
+<!-- Promítačka – own Chromecast receiver (Cast app 7F7E4984), served from slovotoc.cz/promitacka/.
+     Photos come as a custom message (shown in <img>, zoomable); videos come as a normal media LOAD
+     that the Cast framework plays into our own <video>, which is zoomable the same way. -->
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+  #stage { position: absolute; inset: 0; overflow: hidden; }
+  .layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; opacity: 0;
+           transition: opacity .35s ease, transform .15s linear; will-change: transform, opacity; }
+  /* The video is never transformed: on Chromecast with Google TV a scaled <video> came out torn and smeared
+     (Filip's photos, 10. 12. 2026). Zoomed video is drawn into #cv instead, see drawLoop(). */
+  video.layer { transition: opacity .2s ease; transform: none; background: #000; }
+  #label { position: absolute; left: 40px; top: 30px; padding: 10px 22px; border-radius: 12px; background: rgba(0,0,0,.7);
+           color: #ff9f0a; font: 600 44px/1.2 "Google Sans", Roboto, sans-serif; opacity: 0; transition: opacity .3s; z-index: 5; }
+  #cv { position: absolute; left: 0; top: 0; width: 100%; height: 100%; opacity: 0; }
+  #idle { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+          justify-content: center; gap: 18px; color: #9a9a9a; font: 500 34px/1.2 "Google Sans", Roboto, sans-serif;
+          transition: opacity .4s; }
+  #idle svg { width: 96px; height: 96px; }
+  #spin { position: absolute; right: 48px; bottom: 40px; width: 36px; height: 36px; border-radius: 50%;
+          border: 4px solid rgba(255,255,255,.25); border-top-color: #fff; animation: r 1s linear infinite;
+          opacity: 0; transition: opacity .3s; }
+  @keyframes r { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="stage">
+  <img id="imgA" class="layer" alt="">
+  <img id="imgB" class="layer" alt="">
+  <video id="vid" class="layer" playsinline></video>
+  <canvas id="cv"></canvas>
+  <video id="mir" class="layer" playsinline style="width:100%;height:100%;object-fit:contain"></video>
+</div>
+<div id="idle">
+  <svg viewBox="0 0 24 24" fill="none" stroke="#ff9f0a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2.5" y="5" width="19" height="12" rx="2"/><path d="M8 21h8M12 17v4"/>
+  </svg>
+  <div>Promítačka</div>
+</div>
+<div id="spin"></div>
+<div id="label"></div>
+<script>
+'use strict';
+const NS = 'urn:x-cast:cz.fido.promitacka';
+const $ = id => document.getElementById(id);
+const imgs = [$('imgA'), $('imgB')];
+const vid = $('vid');
+let front = 0;              // index of the visible <img>
+let shown = null;           // { el, nw, nh } – what the zoom applies to
+let rect = { x: 0, y: 0, w: 1, h: 1 };   // part of the picture the phone shows (0..1)
+let photoSeq = 0;
+let ctx = null, pm = null;
+
+function reply(senderId, obj) {
+  if (ctx && senderId) { try { ctx.sendCustomMessage(NS, senderId, obj); } catch (e) {} }
+}
+
+/** Geometry: picture nw×nh shown so that rect r fills the W×H screen; never smaller than "fit".
+    Returns fit size (fw, fh), zoom s and the offset (tx, ty) of the scaled fit picture. */
+function geometry(nw, nh, r, W, H, maxS) {
+  const k = Math.min(W / nw, H / nh);
+  const fw = nw * k, fh = nh * k;
+  let s = Math.max(1, Math.min(W / (r.w * fw), H / (r.h * fh)));
+  if (maxS) s = Math.max(1, Math.min(s, maxS));
+  const cx = (r.x + r.w / 2) * fw, cy = (r.y + r.h / 2) * fh;
+  let tx = W / 2 - s * cx, ty = H / 2 - s * cy;
+  tx = s * fw >= W ? Math.min(0, Math.max(W - s * fw, tx)) : (W - s * fw) / 2;
+  ty = s * fh >= H ? Math.min(0, Math.max(H - s * fh, ty)) : (H - s * fh) / 2;
+  return { k, fw, fh, s, tx, ty };
+}
+
+/** Places the shown picture so that `rect` fills the TV like on the phone. */
+function place(animate) {
+  if (!shown || !shown.nw || !shown.nh) return;
+  const W = innerWidth, H = innerHeight, el = shown.el;
+  if (el === vid) { placeVideo(); return; }
+  const g = geometry(shown.nw, shown.nh, rect, W, H);
+  el.style.width = g.fw + 'px';
+  el.style.height = g.fh + 'px';
+  if (!animate) { el.style.transition = 'none'; }
+  el.style.transform = `translate(${g.tx}px, ${g.ty}px) scale(${g.s})`;
+  if (!animate) { void el.offsetWidth; el.style.transition = ''; }
+}
+
+// ---- Video: plain <video> when not zoomed, canvas copy of the visible part when zoomed ----
+const cv = $('cv');
+const cctx = cv.getContext('2d', { alpha: false });
+let cur = null;             // rect currently drawn (eases towards `rect`)
+let looping = false;
+const isFull = r => r.w >= 0.999 && r.h >= 0.999;
+
+// How a zoomed video is shown. Chromecast Ultra: 'canvas' stays black (hardware video plane cannot be read),
+// 'transform' tore the picture on Filip's real videos (10. 12. 2026). 'layout' = resize the element itself.
+let videoMode = 'layout';
+
+// Chromecast Ultra tore zoomed video (seam down the middle, two halves from different frames, colour smears).
+// Tested 10. 12. 2026 with Filip at the TV: 608×1080 broke at any zoom above 1× (even 1.5×, under this cap),
+// 1080×1920 stayed clean up to 3× (the highest tried). So the size of the source decides, not the stretch;
+// the app now converts upright videos to 1080×1920. The cap stays as a safety net until higher zooms are
+// tested; a zoom message may override it with maxStretch (0 = no cap) for that test.
+let maxStretch = 1.7;      // screen pixels per video pixel
+function videoMaxZoom(W, H) {
+  if (!maxStretch) return 0;
+  const k = Math.min(W / shown.nw, H / shown.nh) * (devicePixelRatio || 1);   // screen px per video px at fit
+  return maxStretch / k;
+}
+
+// Chromecast Ultra (CrKey, Chrome 90) tears landscape video at almost every zoom – 4K direct and 1920×1080
+// converted alike, wherever the crop starts (blind test with Filip, 11. 12. 2026). Upright 1080×1920 stayed
+// clean up to 4×; the O2 TV Box was clean too. It may differ from unit to unit, so the phone decides per TV
+// (Nastavení → "Přibližovat vodorovná videa na této TV") and sends landscapeZoom with every zoom.
+// Without it (older app) a landscape video stays whole on Chromecasts; the phone still zooms.
+const isCrKey = /CrKey/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+let landscapeVideoZoom = !isCrKey;
+const videoZoomBlocked = () => !landscapeVideoZoom && shown && shown.nw > shown.nh;
+
+function placeVideo() {
+  const W = innerWidth, H = innerHeight;
+  const r = videoZoomBlocked() ? { x: 0, y: 0, w: 1, h: 1 } : rect;
+  const g = geometry(shown.nw, shown.nh, r, W, H, videoMode === 'canvas' ? 0 : videoMaxZoom(W, H));
+  if (videoMode === 'canvas') {
+    const f = geometry(shown.nw, shown.nh, { x: 0, y: 0, w: 1, h: 1 }, W, H);
+    Object.assign(vid.style, { transform: 'none', left: f.tx + 'px', top: f.ty + 'px', width: f.fw + 'px', height: f.fh + 'px' });
+    if (!isFull(rect) && !looping) { if (!cur) cur = { x: 0, y: 0, w: 1, h: 1 }; looping = true; requestAnimationFrame(drawLoop); }
+    return;
+  }
+  stopCanvas();
+  if (videoMode === 'transform') {
+    vid.style.transition = 'opacity .2s ease, transform .15s linear';
+    Object.assign(vid.style, { left: '0px', top: '0px', width: g.fw + 'px', height: g.fh + 'px',
+                               transform: `translate(${g.tx}px, ${g.ty}px) scale(${g.s})` });
+  } else {
+    vid.style.transition = 'opacity .2s ease, left .15s linear, top .15s linear, width .15s linear, height .15s linear';
+    Object.assign(vid.style, { transform: 'none', left: g.tx + 'px', top: g.ty + 'px',
+                               width: g.fw * g.s + 'px', height: g.fh * g.s + 'px' });
+  }
+}
+
+function drawLoop() {
+  if (!shown || shown.el !== vid) { stopCanvas(); return; }
+  const dpr = devicePixelRatio || 1, W = innerWidth, H = innerHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  }
+  // Ease towards the rect from the phone (it sends ~20 updates/s; this smooths them to the frame rate).
+  const a = 0.35;
+  cur = { x: cur.x + (rect.x - cur.x) * a, y: cur.y + (rect.y - cur.y) * a,
+          w: cur.w + (rect.w - cur.w) * a, h: cur.h + (rect.h - cur.h) * a };
+  const done = Math.abs(cur.x - rect.x) + Math.abs(cur.y - rect.y) + Math.abs(cur.w - rect.w) + Math.abs(cur.h - rect.h) < 0.002;
+  if (done) cur = { ...rect };
+  if (isFull(cur)) { stopCanvas(); return; }          // back to the plain video
+  drawVideoFrame(cur, W, H, dpr);
+  if (cv.style.opacity !== '1') { cv.style.opacity = 1; vid.style.opacity = 0; }
+  requestAnimationFrame(drawLoop);
+}
+
+function drawVideoFrame(r, W, H, dpr) {
+  const nw = vid.videoWidth, nh = vid.videoHeight;
+  if (!nw || !nh) return;
+  const g = geometry(nw, nh, r, W, H);
+  const sc = g.s * g.k;                                // source pixels → screen pixels
+  const dl = Math.max(0, g.tx), dr = Math.min(W, g.tx + g.s * g.fw);
+  const dt = Math.max(0, g.ty), db = Math.min(H, g.ty + g.s * g.fh);
+  cctx.fillStyle = '#000';
+  cctx.fillRect(0, 0, cv.width, cv.height);
+  if (dr <= dl || db <= dt) return;
+  try {
+    cctx.drawImage(vid, (dl - g.tx) / sc, (dt - g.ty) / sc, (dr - dl) / sc, (db - dt) / sc,
+                   dl * dpr, dt * dpr, (dr - dl) * dpr, (db - dt) * dpr);
+  } catch (e) {}
+}
+
+function stopCanvas() {
+  looping = false; cur = null;
+  if (shown && shown.el === vid) vid.style.opacity = 1;
+  cv.style.opacity = 0;
+}
+
+/** Average brightness of a few canvas pixels – lets a test confirm the TV really draws the zoomed video. */
+function probe() {
+  try {
+    const d = cctx.getImageData(cv.width / 4, cv.height / 4, 8, 8).data;
+    let sum = 0; for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2];
+    return Math.round(sum / (d.length / 4) / 3);
+  } catch (e) { return 'err ' + e.message; }
+}
+
+function clampRect(m) {
+  const x = Math.max(0, Math.min(1, +m.x || 0)), y = Math.max(0, Math.min(1, +m.y || 0));
+  const w = Math.max(0.02, Math.min(1 - x, +m.w || 1)), h = Math.max(0.02, Math.min(1 - y, +m.h || 1));
+  return { x, y, w, h };
+}
+
+function setIdle(on) { $('idle').style.opacity = on ? 1 : 0; }
+function setSpin(on) { $('spin').style.opacity = on ? 1 : 0; }
+
+function showPhoto(m, senderId) {
+  const seq = ++photoSeq;
+  const next = imgs[1 - front];
+  const pic = new Image();
+  setSpin(true);
+  pic.onload = () => {
+    if (seq !== photoSeq) return;          // a newer photo was asked for meanwhile
+    next.src = pic.src;
+    stopVideo();
+    shown = { el: next, nw: pic.naturalWidth, nh: pic.naturalHeight };
+    rect = m.rect ? clampRect(m.rect) : { x: 0, y: 0, w: 1, h: 1 };
+    place(false);
+    next.style.opacity = 1;
+    imgs[front].style.opacity = 0;
+    front = 1 - front;
+    setIdle(false); setSpin(false);
+    reply(senderId, { type: 'shown', url: m.url, w: pic.naturalWidth, h: pic.naturalHeight });
+  };
+  pic.onerror = () => {
+    if (seq !== photoSeq) return;
+    setSpin(false);
+    reply(senderId, { type: 'error', what: 'photo', url: m.url });
+  };
+  pic.src = m.url;
+}
+
+function stopVideo() {
+  vid.style.opacity = 0;
+  looping = false; cur = null; cv.style.opacity = 0;
+  if (pm && pm.getPlayerState && pm.getPlayerState() !== cast.framework.messages.PlayerState.IDLE) {
+    try { pm.stop(); } catch (e) {}
+  }
+}
+
+function showVideo() {
+  photoSeq++;                               // a photo still loading must not cover the video
+  imgs.forEach(i => { i.style.opacity = 0; });
+  rect = { x: 0, y: 0, w: 1, h: 1 };
+  shown = { el: vid, nw: vid.videoWidth || 16, nh: vid.videoHeight || 9 };
+  place(false);
+  vid.style.opacity = 1;
+  setIdle(false);
+}
+
+vid.addEventListener('loadedmetadata', () => {
+  if (shown && shown.el === vid) { shown.nw = vid.videoWidth; shown.nh = vid.videoHeight; place(false); }
+});
+vid.addEventListener('waiting', () => setSpin(true));
+vid.addEventListener('playing', () => setSpin(false));
+vid.addEventListener('pause', () => setSpin(false));
+addEventListener('resize', () => place(false));
+
+// ---- Screen mirroring, fast path (11. 12. 2026). The Cast player kept ~10 s of buffer behind the phone.
+// Here the page itself fetches the phone's short fMP4 pieces (init.mp4, live<N>.m4s – the same files the
+// HLS list names) and feeds them to MediaSource, staying ~0.5 s behind the newest piece. Tested before
+// building it: on the Ultra (Chrome 90) fetch from this https page to http://<phone> works, MSE plays H.264 High.
+const mir = $('mir');
+let M = null;                               // the running mirror, or null
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function stopMirror() {
+  if (!M) return;
+  M.stopped = true; clearInterval(M.timer);
+  mir.style.opacity = 0;
+  try { mir.pause(); mir.removeAttribute('src'); mir.load(); } catch (e) {}
+  M = null;
+}
+async function startMirror(m, senderId) {
+  stopMirror(); stopVideo(); photoSeq++;
+  imgs.forEach(i => { i.style.opacity = 0; }); shown = null;
+  // Right after a piece arrives the buffer holds up to one piece more than just before, so the limits
+  // count from one piece length (seg): first test jumped on every piece with a fixed 1.5 s limit.
+  const seg = m.seg || 1, margin = m.target || 0.3;
+  const high = seg + margin, maxLag = high + (m.jumpAfter || 1.5);
+  const base = m.url.replace(/[^/]*$/, '');
+  const S = M = { stopped: false, next: -1, got: 0, jumps: 0, stalls: 0, playing: false, last: Date.now() };
+  setIdle(false); setSpin(true);
+  const ms = new MediaSource();
+  mir.src = URL.createObjectURL(ms);
+  await new Promise(r => ms.addEventListener('sourceopen', r, { once: true }));
+  if (S.stopped) return;
+  let sb;
+  const get = async name => { const r = await fetch(base + name, { cache: 'no-store' }); if (!r.ok) throw 'http ' + r.status; return r.arrayBuffer(); };
+  const append = buf => new Promise((res, rej) => {
+    const ok = () => { sb.removeEventListener('error', bad); res(); };
+    const bad = () => { sb.removeEventListener('updateend', ok); rej('append'); };
+    sb.addEventListener('updateend', ok, { once: true }); sb.addEventListener('error', bad, { once: true });
+    sb.appendBuffer(buf);
+  });
+  try {
+    sb = ms.addSourceBuffer(m.mime || 'video/mp4; codecs="avc1.640028,mp4a.40.2"');
+    const list = await (await fetch(m.url, { cache: 'no-store' })).text();
+    const nums = [...list.matchAll(/live(\d+)\.m4s/g)].map(x => +x[1]);
+    if (!nums.length) throw 'no pieces yet';
+    S.next = nums[nums.length - 1];         // start with the newest piece only
+    await append(await get('init.mp4'));
+  } catch (e) { setSpin(false); reply(senderId, { type: 'mirror', error: String(e) }); return; }
+  mir.addEventListener('waiting', () => { if (M === S && S.playing) S.stalls++; });
+
+  // Keep close to the newest picture: catch up a little faster, or jump when far behind.
+  S.timer = setInterval(() => {
+    if (S.stopped) return;
+    const b = mir.buffered; if (!b.length) return;
+    const end = b.end(b.length - 1);
+    if (!S.playing) {
+      if (end - b.start(0) >= 0.2) {
+        mir.currentTime = Math.max(b.start(0), end - Math.min(high, end - b.start(0))); mir.play().catch(() => {});
+        S.playing = true; mir.style.opacity = 1; setSpin(false);
+      }
+      return;
+    }
+    const t = mir.currentTime;
+    let inside = false;
+    for (let i = 0; i < b.length; i++) if (t >= b.start(i) - 0.05 && t <= b.end(i)) inside = true;
+    const lag = end - t;
+    if (!inside || lag > maxLag) { mir.currentTime = Math.max(b.start(b.length - 1), end - margin); S.jumps++; }
+    else if (m.rate !== false) mir.playbackRate = lag > high + 0.15 ? 1.1 : 1.0;
+    if (m.stats && Date.now() - (S.statAt || 0) > 1000) {
+      S.statAt = Date.now();
+      reply(senderId, { type: 'mirrorStats', pos: +t.toFixed(3), end: +end.toFixed(3), lag: +lag.toFixed(3), got: S.got,
+                        jumps: S.jumps, stalls: S.stalls, rate: mir.playbackRate, ranges: b.length, paused: mir.paused });
+    }
+    if (Date.now() - S.last > 6000) {      // no new piece for 6 s: the broadcast was stopped
+      reply(senderId, { type: 'mirrorEnded' });
+      stopMirror(); setIdle(true);
+    }
+  }, 100);
+
+  // Fetch piece after piece; a piece not made yet is simply asked for again a moment later.
+  while (!S.stopped) {
+    let buf = null;
+    try { buf = await get('live' + S.next + '.m4s'); } catch (e) { await sleep(m.poll || 60); continue; }
+    if (S.stopped) break;
+    try {
+      const b = mir.buffered;               // drop what is long played (memory)
+      if (b.length && mir.currentTime - b.start(0) > 30) await new Promise(r => { sb.addEventListener('updateend', r, { once: true }); sb.remove(0, mir.currentTime - 10); });
+      await append(buf);
+    } catch (e) { reply(senderId, { type: 'mirror', error: String(e) }); stopMirror(); setIdle(true); break; }
+    S.next++; S.got++; S.last = Date.now();
+  }
+}
+
+function handle(m, senderId) {
+  if (!m || typeof m !== 'object') return;
+  switch (m.type) {
+    case 'photo': stopMirror(); showPhoto(m, senderId); break;
+    case 'mirror': startMirror(m, senderId); break;
+    case 'mirrorStop': stopMirror(); setIdle(true); break;
+    case 'zoom':
+      if (m.mode === 'layout' || m.mode === 'transform' || m.mode === 'canvas') videoMode = m.mode;
+      if (typeof m.maxStretch === 'number') maxStretch = m.maxStretch;
+      if (typeof m.landscapeZoom === 'boolean') landscapeVideoZoom = m.landscapeZoom;   // phone setting per TV
+      rect = clampRect(m);
+      place(true);
+      if (m.ack) setTimeout(() => reply(senderId, {
+        type: 'zoomed', el: shown ? shown.el.tagName : null,
+        transform: shown && shown.el !== vid ? shown.el.style.transform : null,
+        canvas: cv.style.opacity === '1', probe: cv.style.opacity === '1' ? probe() : null,
+        video: shown && shown.el === vid ? [vid.videoWidth, vid.videoHeight, vid.paused] : null,
+        mode: videoMode, dpr: devicePixelRatio,
+        maxZoom: shown && shown.el === vid ? +videoMaxZoom(innerWidth, innerHeight).toFixed(2) : null,
+        size: shown && shown.el === vid ? [vid.style.width, vid.style.height] : null, blocked: !!videoZoomBlocked() }), 800);
+      break;
+    case 'clear':
+      stopMirror(); photoSeq++; stopVideo(); imgs.forEach(i => { i.style.opacity = 0; }); shown = null; setIdle(true); break;
+    case 'label': {                           // tests: big caption so Filip can tell variants apart
+      const l = $('label'); l.textContent = m.text || ''; l.style.opacity = m.text ? 1 : 0; break;
+    }
+    case 'previewVideo':                      // normal-browser preview only (no Cast framework there)
+      vid.src = m.url; vid.muted = true; vid.loop = true; vid.play(); showVideo(); break;
+    case 'netprobe': {                        // tests: which ways to reach the phone over plain http work here
+      const out = { type: 'netprobe' };
+      const done = () => { if ('fetch' in out && 'ws' in out && 'xhr' in out) reply(senderId, out); };
+      fetch(m.url, { cache: 'no-store' }).then(r => { out.fetch = 'ok ' + r.status; done(); })
+        .catch(e => { out.fetch = 'err ' + e.message; done(); });
+      try { const x = new XMLHttpRequest(); x.open('GET', m.url); x.onload = () => { out.xhr = 'ok ' + x.status; done(); };
+            x.onerror = () => { out.xhr = 'err'; done(); }; x.send(); } catch (e) { out.xhr = 'throw ' + e.message; done(); }
+      try { const ws = new WebSocket(m.url.replace(/^http/, 'ws'));
+            ws.onopen = () => { out.ws = 'open'; ws.close(); done(); };
+            ws.onerror = () => { if (!('ws' in out)) { out.ws = 'error (not blocked)'; done(); } };
+      } catch (e) { out.ws = 'throw ' + e.name + ': ' + e.message; done(); }
+      out.mse = typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028,mp4a.40.2"');
+      out.secure = window.isSecureContext;
+      break;
+    }
+    case 'ping':
+      reply(senderId, { type: 'pong', w: innerWidth, h: innerHeight, ua: navigator.userAgent }); break;
+  }
+}
+
+window.handle = handle;     // preview in a normal browser: handle({type:'photo', url:…})
+if (window.cast && cast.framework && /CrKey|Android/i.test(navigator.userAgent)) {
+  ctx = cast.framework.CastReceiverContext.getInstance();
+  pm = ctx.getPlayerManager();
+  pm.setMediaElement(vid);
+  pm.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, req => { stopMirror(); showVideo(); return req; });
+  ctx.addCustomMessageListener(NS, e => handle(e.data, e.senderId));
+  ctx.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, e => {
+    if (ctx.getSenders().length === 0 && e.reason === cast.framework.system.DisconnectReason.REQUESTED_BY_SENDER) ctx.stop();
+  });
+  const options = new cast.framework.CastReceiverOptions();
+  options.disableIdleTimeout = true;          // photos are not "media": without this the TV would quit after a while
+  options.customNamespaces = { [NS]: cast.framework.system.MessageType.JSON };
+  options.maxInactivity = 3600;
+  ctx.start(options);
+}
+</script>
+</body>
+</html>
