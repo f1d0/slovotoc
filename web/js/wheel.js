@@ -22,6 +22,7 @@ export class Wheel {
     this.onChange = onChange || (() => {});
     this.onSubmit = onSubmit || (() => {});
     this.letters = [];
+    this.items = [];        // letters plus accent tiles; a resize can come first
     this.buttons = [];
     this.slots = [];        // slots[i] = angular slot of letter i
     this.selected = [];     // indices into letters, in pick order

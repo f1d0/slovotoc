@@ -45,7 +45,7 @@ const fakeDb = (rows) => async route => {
 async function page(rows) {
   const ctx = await b.newContext({ viewport:{width:430,height:932}, hasTouch:true, isMobile:true });
   const p = await ctx.newPage();
-  p.on('pageerror', e => out.push({n:'PAGEERROR '+e.message, ok:false}));
+  p.on('pageerror', e => rec('chyba ve stránce', false, e.stack ?? e.message));
   await p.route('**/*', fakeDb(rows));
   await p.goto('http://localhost:8765/', { waitUntil:'domcontentloaded' });
   await p.evaluate(()=>localStorage.clear());

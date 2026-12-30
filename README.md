@@ -255,6 +255,15 @@ email address. Score is the highest level ever reached, so starting over
 doesn't cost you your place. Every call has a timeout and falls back to local
 data, so the game stays playable when Supabase is asleep or unreachable.
 
+That same quality hides an outage. Supabase pauses a free project after about
+a week without enough requests; it did in December 2026, and the shared board
+was gone for two weeks before anyone mentioned it. `npm run health`
+(`tools/health.mjs`) asks the database what the game asks it, and
+`.github/workflows/health.yml` does so four times a day from `main`: that is
+some of the traffic that keeps the project awake, and a failed run when it is
+not. To wake it: Supabase dashboard → project → Resume. Data survives a pause
+and can be restored for a year.
+
 Table setup: [`docs/leaderboard.sql`](docs/leaderboard.sql), then
 [`docs/leaderboard-pin.sql`](docs/leaderboard-pin.sql), then
 [`docs/leaderboard-stats.sql`](docs/leaderboard-stats.sql).

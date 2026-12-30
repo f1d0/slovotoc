@@ -20,6 +20,8 @@ async function fresh() {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
+  // Never let a test player reach the real leaderboard.
+  await page.route(u => u.hostname.includes('supabase'), r => r.abort());
   await page.goto('http://localhost:8767/', { waitUntil: 'domcontentloaded' });
   page.__errors = errors;
   page.__ctx = ctx;
@@ -186,6 +188,8 @@ const coins = page => page.evaluate(() => window.__slovotoc.state().coins);
   await page.click('#ov-next');
   await page.waitForTimeout(2500);
   const afterClean = (await hints(page)).clean;
+  // finishing the first level offers a PIN, and that card covers the game
+  if (await page.locator('#sp-later').count()) { await page.click('#sp-later'); await page.waitForTimeout(500); }
   // level 2, with a hint
   await page.click('#btn-bulb');
   await page.waitForTimeout(800);

@@ -1,0 +1,23 @@
+name: Database health check
+
+# See tools/health.mjs. Scheduled runs only ever happen on the default branch.
+# In a public repository GitHub switches schedules off after 60 days without
+# any activity in it; if that happens, re-enable this one in the Actions tab.
+on:
+  schedule:
+    - cron: '23 5,11,17,21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node tools/health.mjs
