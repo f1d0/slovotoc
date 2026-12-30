@@ -15,6 +15,8 @@
 # to pass the kid-safe filter like everything else, and write down who asked
 # and what it means so the next person can judge it.
 #
+# "-slovo" removes a bonus word that turned out not to be one.
+#
 # Run tools/add-words.mjs after editing. That is all it takes — no
 # dictionaries to download and no crossword is touched.
 
@@ -41,3 +43,15 @@ kolců
 kolcem
 kolcům
 kolcích
+
+# vona – colloquial "ona", with the rest of its set. Everyday speech in
+# Bohemia; the dictionaries leave it out as non-standard. Reported on level 184.
+von
+vona
+vono
+voni
+
+# A leading "-" takes a word out of the bonus lists again.
+# roda – in no dictionary checked (not SSJČ, not the ÚJČ handbook).
+# Reported on level 172.
+-roda

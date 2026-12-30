@@ -28,9 +28,11 @@ const fits = (bare, have) => {
 
 const words = [];
 const rejected = [];
+const dropped = new Set();   // "-slovo": not a word after all
 for (const line of readFileSync(EXTRA, 'utf8').split('\n')) {
   const w = line.split('#')[0].trim().toLowerCase();
   if (!w) continue;
+  if (w.startsWith('-')) { dropped.add(w.slice(1).trim()); continue; }
   // The kid-safe filter applies here as much as anywhere: a hand-written list
   // is the easiest place to let something through by accident.
   if (isPlayable(w)) words.push(w); else rejected.push(w);
@@ -39,6 +41,7 @@ if (rejected.length) console.error(`skipped (unplayable or filtered): ${rejected
 
 const data = JSON.parse(readFileSync(LEVELS, 'utf8'));
 const placed = new Map();   // word -> how many levels took it
+const gone = new Map();     // word -> how many levels lost it
 let n = 0;
 for (const pack of data.packs) {
   for (const level of pack.levels) {
@@ -51,7 +54,12 @@ for (const pack of data.packs) {
       bonus.add(w);
       placed.set(w, (placed.get(w) ?? 0) + 1);
     }
-    if (bonus.size !== level.bonus.length) level.bonus = [...bonus].sort();
+    // Bonus lists only, like everything here: a crossword answer stays put.
+    let lost = 0;
+    for (const w of dropped) {
+      if (bonus.delete(w)) { lost++; gone.set(w, (gone.get(w) ?? 0) + 1); }
+    }
+    if (lost || bonus.size !== level.bonus.length) level.bonus = [...bonus].sort();
   }
 }
 
@@ -61,7 +69,8 @@ for (const w of words) {
   const got = placed.get(w) ?? 0;
   console.error(`  ${w.padEnd(10)} ${got ? `added to ${got} level(s)` : 'already there, or no wheel can spell it'}`);
 }
+for (const w of dropped) console.error(`  -${w.padEnd(9)} ${gone.has(w) ? `removed from ${gone.get(w)} level(s)` : 'already gone'}`);
 if (check) { console.error('\n--check: nothing written'); process.exit(added.length ? 0 : 0); }
-if (!added.length) { console.error('nothing to do'); process.exit(0); }
+if (!added.length && !gone.size) { console.error('nothing to do'); process.exit(0); }
 writeFileSync(LEVELS, JSON.stringify(data));
 console.error(`\nwritten: ${added.reduce((a, [, c]) => a + c, 0)} new bonus entries`);

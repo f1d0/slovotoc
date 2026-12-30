@@ -315,7 +315,7 @@ tap, and `npm run reports` lists what is waiting:
 ```
 
 Acting on one is: add the word to `tools/extra-words.txt` with a note on what
-it is, `npm run words`, then set the row's status to `added` in Supabase so it
+it is (a line starting with `-` removes a bonus word instead), `npm run words`, then set the row's status to `added` in Supabase so it
 drops off the list. Reporting the same word twice from one phone is not a new
 report — a plain insert whose unique constraint answers 409, which the client
 counts as success. Deliberately not an upsert: an upsert names the conflicting

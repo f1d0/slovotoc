@@ -21,6 +21,9 @@ async function fresh({ route, init } = {}) {
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
   if (init) await page.addInitScript(init);
+  // Never let a test player reach the real leaderboard. Registered first, so
+  // a test's own fake database still wins.
+  await page.route(u => u.hostname.includes('supabase'), r => r.abort());
   if (route) await page.route('**/*', route);
   await page.goto('http://localhost:8765/', { waitUntil: 'domcontentloaded' });
   page.__errors = errors;

@@ -7,6 +7,8 @@ const NORM='Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/6
 async function run(label, ua) {
   const ctx = await b.newContext({ viewport:{width:430,height:932}, hasTouch:true, isMobile:true, userAgent:ua });
   const p = await ctx.newPage();
+  // Never let a test player reach the real leaderboard.
+  await p.route(u => u.hostname.includes('supabase'), r => r.abort());
   await p.goto('http://localhost:8766/', {waitUntil:'domcontentloaded'});
   await p.evaluate(()=>localStorage.clear());
   await p.reload({waitUntil:'domcontentloaded'});

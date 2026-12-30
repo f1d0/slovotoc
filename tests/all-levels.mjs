@@ -36,6 +36,8 @@ async function worker(id) {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
+  // Never let a test player reach the real leaderboard.
+  await page.route(u => u.hostname.includes('supabase'), r => r.abort());
   await page.goto('http://localhost:8765/', { waitUntil: 'domcontentloaded' });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: 'domcontentloaded' });

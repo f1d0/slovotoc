@@ -78,6 +78,7 @@ console.error(`+ ${derived} adjective forms derived from the regular pattern = $
 let hand = 0;
 for (const line of readFileSync(EXTRA, 'utf8').split('\n')) {
   const w = line.split('#')[0].trim().toLowerCase();
+  if (w.startsWith('-')) { pool.delete(w.slice(1).trim()); continue; }   // reported as not a word
   if (w && isPlayable(w) && !pool.has(w)) { pool.add(w); hand++; }
 }
 console.error(`+ ${hand} hand-added words from extra-words.txt = ${pool.size}`);
